@@ -65,6 +65,7 @@ struct base_perf_report_t {
     virtual void dump_alg(std::ostream &) const { SAFE_V(FAIL); }
     virtual void dump_cfg(std::ostream &) const { SAFE_V(FAIL); }
     virtual void dump_desc(std::ostream &) const { SAFE_V(FAIL); }
+    virtual void dump_desc_csv(std::ostream &) const { SAFE_V(FAIL); }
     virtual void dump_flags(std::ostream &) const { SAFE_V(FAIL); }
     virtual void dump_rnn_activation(std::ostream &) const { SAFE_V(FAIL); }
     virtual void dump_rnn_direction(std::ostream &) const { SAFE_V(FAIL); }
@@ -82,6 +83,8 @@ private:
             footer_printed = true;
         }
     }
+
+    void dump_perf_csv_header() const;
 
     static timer::timer_t::mode_t modifier2mode(char c) {
         if (c == '-') return timer::timer_t::min;
