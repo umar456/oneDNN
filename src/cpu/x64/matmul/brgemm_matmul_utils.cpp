@@ -509,6 +509,8 @@ status_t brgemm_matmul_conf_utils_t::set_or_check_B_tag(memory_desc_t &B_md,
                     : memory_desc_matches_one_of_tag(B_md,
                               plain_tensor_layout_tag,
                               transposed_tensor_layout_tag, acbd, adbc);
+            const bool allow_treat_as_plain
+                    = bgmmc.N == 1 && memory_desc_wrapper(B_md).is_canonical();
             const bool plain_transposed_matched
                     = memory_desc_matches_tag(B_md, plain_tensor_layout_tag)
                     && memory_desc_matches_tag(
@@ -523,6 +525,7 @@ status_t brgemm_matmul_conf_utils_t::set_or_check_B_tag(memory_desc_t &B_md,
                     // TODO: update helper.transB() to handle the case that
                     // wei tag can be represented in both plain and transposed
                     bgmmc.wei_tag = helper.transB() == 'N'
+                                    || allow_treat_as_plain
                                     || (plain_transposed_matched
                                             && B_d.blocking_desc()
                                                             .strides[bgmmc.ndims
