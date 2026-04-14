@@ -28,7 +28,7 @@
 #include <memory>
 #include <random>
 
-#define DEBUG_PRINT_MEM 1
+#define DEBUG_PRINT_MEM 0
 
 using mdt = memory::data_type;
 using dnnl::accumulation_mode;
@@ -2494,6 +2494,48 @@ public:
             strm.wait();
             print_mem(t.m_dS, "DEBUG kernel P_dropped (via dS)");
             print_mem(ref_score2, "DEBUG ref P_dropped (score2)");
+
+            // Compare kernel dS (4D, p.dt.dt) vs ref_score2 (5D, f32)
+            // Reshape ref_score2 from 5D to 4D and cast dS to f32
+            const memory::dims dS_dims
+                    = {p.mb, p.heads.q, p.seq_len.q, p.seq_len.kv};
+            auto ref_4d = reshape(strm, ref_score2,
+                    memory::desc(dS_dims, mdt::f32,
+                            memory::format_tag::abcd));
+            auto kern_f32 = as(strm, t.m_dS, mdt::f32);
+            strm.wait();
+
+            const float *ref_ptr
+                    = (const float *)ref_4d.map_data();
+            const float *kern_ptr
+                    = (const float *)kern_f32.map_data();
+            const size_t nelems = (size_t)p.mb * p.heads.q
+                    * p.seq_len.q * p.seq_len.kv;
+            int ndiff = 0;
+            const float atol = 1e-3f;
+            for (size_t idx = 0; idx < nelems; idx++) {
+                float r = ref_ptr[idx], k = kern_ptr[idx];
+                float diff = std::abs(r - k);
+                if (diff > atol) {
+                    int kv = idx % p.seq_len.kv;
+                    int tmp = idx / p.seq_len.kv;
+                    int sq = tmp % p.seq_len.q;
+                    tmp /= p.seq_len.q;
+                    int h = tmp % p.heads.q;
+                    int b = tmp / p.heads.q;
+                    if (ndiff < 64) {
+                        printf("MISMATCH [b=%d h=%d q=%d kv=%d]: "
+                               "kern=%.6f ref=%.6f diff=%.6f\n",
+                                b, h, sq, kv, k, r, diff);
+                    }
+                    ndiff++;
+                }
+            }
+            printf("Total mismatches: %d / %zu (atol=%.4f)\n",
+                    ndiff, nelems, atol);
+            ref_4d.unmap_data((void *)ref_ptr);
+            kern_f32.unmap_data((void *)kern_ptr);
+
             return; // skip gradient comparisons — kernel returned early
         }
 
