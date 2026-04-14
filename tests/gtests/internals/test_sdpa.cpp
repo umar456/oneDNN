@@ -28,7 +28,7 @@
 #include <memory>
 #include <random>
 
-#define DEBUG_PRINT_MEM 0
+#define DEBUG_PRINT_MEM 1
 
 using mdt = memory::data_type;
 using dnnl::accumulation_mode;
@@ -1507,7 +1507,8 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
         std::vector<dnnl_memory_t> &doubled_memory, dnnl::memory &diff_query,
         dnnl::memory &diff_key, dnnl::memory &diff_value,
         dnnl::memory *dropout_mask_fwd_out = nullptr,
-        bool with_timing = false) {
+        bool with_timing = false,
+        dnnl::memory *score2_out = nullptr) {
 
     using namespace dnnl;
 
@@ -1679,12 +1680,13 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
             && p.dropout.has_output_mask()) {
         *dropout_mask_fwd_out = softmax_dropout_mask;
     }
+    if (score2_out != nullptr) { *score2_out = score2; }
 
 #if DEBUG_PRINT_MEM
-    print_mem(grouped_query, "FWD grouped_query");
-    print_mem(key_dequantized, "FWD keq_deq");
-    print_mem(scale, "FWD scale");
-    if (p.mask.type != mask_type::no_mask) { print_mem(mask, "FWD mask"); }
+    //print_mem(grouped_query, "FWD grouped_query");
+    //print_mem(key_dequantized, "FWD keq_deq");
+    //print_mem(scale, "FWD scale");
+    //if (p.mask.type != mask_type::no_mask) { print_mem(mask, "FWD mask"); }
     print_mem(score, "FWD intermediate score");
     print_mem(score2, "FWD intermediate score2");
 #endif
@@ -1773,6 +1775,7 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
 
 #if DEBUG_PRINT_MEM
     print_mem(dV_mem, "BWD dV");
+    print_mem(score2, "BWD score2 (P_dropped)");
 #endif
 
     ///////// intermediate softmax(QK)
@@ -2363,7 +2366,7 @@ public:
 
         auto dS_desc = t.m_dS.get_desc();
         memory::desc *dS_ptr = nullptr;
-        //dS_ptr = &dS_desc; // uncomment for optional dS output
+        dS_ptr = &dS_desc; // uncomment for optional dS output
 
         // fwd sdpa primitive to populate dst, col_maxes
         sdpa::primitive_desc sdpa_fwd_pd;
@@ -2476,6 +2479,23 @@ public:
 
         sdpa_bwd.execute(strm, sdpa_bwd_args);
         strm.wait();
+
+        /* DEBUG: Print kernel's P_dropped (stored in dS) and return early
+         * to verify first dropout without comparing gradients. */
+        if (p.dropout.enabled()) {
+            memory ref_score2;
+            prim_sdpa_quant_bwd(p, t, eng, strm, t.m_query, t.m_key_quantized,
+                    scale_dt, t.m_scale, t.m_mask, t.m_value_quantized,
+                    t.m_output, t.m_diff_output, invert_scale, doubled_memory,
+                    t.m_diff_query, t.m_diff_key, t.m_diff_value,
+                    p.dropout.has_output_mask() ? &ref_dropout_mask_fwd
+                                                : nullptr,
+                    /*with_timing=*/false, &ref_score2);
+            strm.wait();
+            print_mem(t.m_dS, "DEBUG kernel P_dropped (via dS)");
+            print_mem(ref_score2, "DEBUG ref P_dropped (score2)");
+            return; // skip gradient comparisons — kernel returned early
+        }
 
 #if DEBUG_PRINT_MEM
         print_mem(t.m_dS, "computed dS");

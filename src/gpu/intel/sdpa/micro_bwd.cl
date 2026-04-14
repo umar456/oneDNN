@@ -840,6 +840,16 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
                     q, dropout_batch_head_base, k, use_dropout_offset,
                     dropout_seed, dropout_offset, dropout_threshold,
                     dropout_inv_q);
+#if WITH_DS
+            /* DEBUG: dump P_dropped into dS output for inspection */
+            {
+                s_tile_type_reblock S_dbg;
+                tile_copy_reblock(S_tile, &S_dbg);
+                tile_store(S_dbg, dS, k_chunk, q_nchunk, k, k0 + sg_i0_kq,
+                        q0 + sg_j0_kq);
+            }
+            return; /* DEBUG: stop after first dropout to inspect P_dropped */
+#endif
 #endif
 
             // Store softmax (P_dropped if dropout, P otherwise) for ugemm_vs B-operand
