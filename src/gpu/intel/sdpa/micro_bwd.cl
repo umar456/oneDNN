@@ -29,72 +29,6 @@
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define DIV_UP(x, y) (((x) + (y) - 1) / (y))
 
-#if WITH_DROPOUT
-#define dropout_mul(x, y) ((x) * (y))
-#define dropout_predicate(offset_r, offset_c) \
-    ({ \
-        ulong _goff = batch_head_base + (ulong)offset_c * (ulong)k_stride \
-                + (ulong)offset_r; \
-        uint _philox = use_dropout_offset \
-                ? philox_4x32_s64(_goff, (ulong)seed, (ulong)offset) \
-                : philox_4x32((uint)_goff, (uint)seed); \
-        (offset_r < max_r && offset_c < max_c) && (_philox > threshold); \
-    })
-
-inline void apply_dropout_s_tile(
-        s_tile_type *tile, int tile_offset_r, int tile_offset_c, int max_r,
-        int max_c, ulong batch_head_base, int k_stride, int use_dropout_offset,
-        long seed, long offset, uint threshold, float inv_q
-#if DROPOUT_OUTPUT_MASK
-        ,
-        global uchar *mask_buf
-#endif
-) {
-    s_tile_type scale_tile;
-    /* Build float scale tile: inv_q if keep, 0.f if drop -- same type as s_tile */
-    tile_predicated_select(scale_tile, tile_offset_r, tile_offset_c,
-            dropout_predicate, inv_q, 0.f, SUBGROUP_SIZE,
-            ugemm_kq_c_type_block0, ugemm_kq_c_type_block1,
-            ugemm_kq_c_type_nblock0, ugemm_kq_c_type_nblock1);
-
-    /* Multiply S_tile element-wise by scale tile (both float, no conversion) */
-    s_tile_type tmp = *tile;
-    tile_binary(tmp, scale_tile, dropout_mul);
-    *tile = tmp;
-
-#if DROPOUT_OUTPUT_MASK
-    /* Derive uchar mask from scale_tile: nonzero -> 1 (keep), zero -> 0 (drop) */
-#define dropout_scale_to_mask(x) ((uchar)((x) != 0.f))
-    tile_store_global_bounds_cvt(scale_tile, mask_buf + batch_head_base,
-            (ulong)k_stride, tile_offset_r, tile_offset_c, max_r, max_c,
-            dropout_scale_to_mask, SUBGROUP_SIZE, ugemm_kq_c_type_block0,
-            ugemm_kq_c_type_block1, ugemm_kq_c_type_nblock0,
-            ugemm_kq_c_type_nblock1);
-#undef dropout_scale_to_mask
-#endif
-}
-
-inline void apply_dropout_dP_tile(p_tile_type *tile, int tile_offset_r,
-        int tile_offset_c, int max_r, int max_c, ulong batch_head_base,
-        int k_stride, int use_dropout_offset, long seed, long offset,
-        uint threshold, float inv_q) {
-    /* Build float scale tile using vtdA geometry: inv_q if keep, 0.f if drop */
-    p_tile_type scale_p_tile;
-    tile_predicated_select(scale_p_tile, tile_offset_r, tile_offset_c,
-            dropout_predicate, inv_q, 0.f, SUBGROUP_SIZE,
-            ugemm_vtdA_c_type_block0, ugemm_vtdA_c_type_block1,
-            ugemm_vtdA_c_type_nblock0, ugemm_vtdA_c_type_nblock1);
-
-    /* Multiply dP_tile element-wise by scale tile */
-    p_tile_type tmp = *tile;
-    tile_binary(tmp, scale_p_tile, dropout_mul);
-    *tile = tmp;
-}
-
-#undef dropout_mul
-#undef dropout_predicate
-#endif
-
 #define sg_per_wg_BcBr \
     (ugemm_kq_sg_per_wg_m * ugemm_kq_sg_per_wg_n) // same for kq, vtdA
 #define sg_per_wg_BcD \
@@ -315,6 +249,78 @@ DECLARE_2D_TILE_SLM_ADD(a_tile_type, float, SUBGROUP_SIZE,
 DECLARE_2D_TILE_SLM_ADD_T(a_tile_type, float, SUBGROUP_SIZE,
         ugemm_qdSt_c_type_block0, ugemm_qdSt_c_type_block1,
         ugemm_qdSt_c_type_nblock0, ugemm_qdSt_c_type_nblock1)
+
+#if WITH_DROPOUT
+
+/* Apply inverted dropout in-place to an S tile (s_tile_type = ugemm_kq_c_type).
+ * Regenerates the forward Philox mask and scales kept elements by inv_q,
+ * zeros dropped elements. */
+inline void apply_dropout_s_tile(
+        s_tile_type *tile, int tile_offset_r, int tile_offset_c, int max_r,
+        int max_c, ulong batch_head_base, int k_stride, int use_dropout_offset,
+        long seed, long offset, uint threshold, float inv_q) {
+
+#define dropout_predicate_s(offset_r, offset_c) \
+    ({ \
+        ulong _goff = batch_head_base + (ulong)offset_c * (ulong)k_stride \
+                + (ulong)offset_r; \
+        uint _philox = use_dropout_offset \
+                ? philox_4x32_s64(_goff, (ulong)seed, (ulong)offset) \
+                : philox_4x32((uint)_goff, (uint)seed); \
+        (offset_r < max_r && offset_c < max_c) && (_philox > threshold); \
+    })
+
+    s_tile_type scale_tile;
+    tile_fill(scale_tile, 0.f);
+    tile_predicated_select(scale_tile, tile_offset_r, tile_offset_c,
+            dropout_predicate_s, inv_q, 0.f, SUBGROUP_SIZE,
+            ugemm_kq_c_type_block0, ugemm_kq_c_type_block1,
+            ugemm_kq_c_type_nblock0, ugemm_kq_c_type_nblock1);
+
+    s_tile_type tmp = *tile;
+#define dropout_mul_s(x, y) ((x) * (y))
+    tile_binary(tmp, scale_tile, dropout_mul_s);
+#undef dropout_mul_s
+    *tile = tmp;
+
+#undef dropout_predicate_s
+}
+
+/* Apply inverted dropout in-place to a dP tile (p_tile_type = ugemm_vtdA_c_type).
+ * Uses the same Philox mask as the forward pass to backpropagate through
+ * the dropout Jacobian: dP = dP_raw * Z / q. */
+inline void apply_dropout_dP_tile(
+        p_tile_type *tile, int tile_offset_r, int tile_offset_c, int max_r,
+        int max_c, ulong batch_head_base, int k_stride, int use_dropout_offset,
+        long seed, long offset, uint threshold, float inv_q) {
+
+#define dropout_predicate_p(offset_r, offset_c) \
+    ({ \
+        ulong _goff = batch_head_base + (ulong)offset_c * (ulong)k_stride \
+                + (ulong)offset_r; \
+        uint _philox = use_dropout_offset \
+                ? philox_4x32_s64(_goff, (ulong)seed, (ulong)offset) \
+                : philox_4x32((uint)_goff, (uint)seed); \
+        (offset_r < max_r && offset_c < max_c) && (_philox > threshold); \
+    })
+
+    p_tile_type scale_tile;
+    tile_fill(scale_tile, 0.f);
+    tile_predicated_select(scale_tile, tile_offset_r, tile_offset_c,
+            dropout_predicate_p, inv_q, 0.f, SUBGROUP_SIZE,
+            ugemm_vtdA_c_type_block0, ugemm_vtdA_c_type_block1,
+            ugemm_vtdA_c_type_nblock0, ugemm_vtdA_c_type_nblock1);
+
+    p_tile_type tmp = *tile;
+#define dropout_mul_p(x, y) ((x) * (y))
+    tile_binary(tmp, scale_tile, dropout_mul_p);
+#undef dropout_mul_p
+    *tile = tmp;
+
+#undef dropout_predicate_p
+}
+
+#endif
 
 #define tile_load_block_rem_q(t, ptr, n, ld, off_r, off_c, load_rem) \
     if (load_rem) { \
@@ -591,7 +597,7 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
     /* SLM allocations -- place in one array to work around compiler bug */
 #define K_slm_size (ugemm_kq_wg_tile_m * D_MAX * sizeof(KEY_DATA_T))
 #define S_slm_size (ugemm_kq_wg_tile_m * ugemm_kq_wg_tile_n * sizeof(FMA_TYPE))
-#if USE_SYSTOLIC_UKERNEL
+#if USE_SYSTOLIC_UKERNEL || WITH_DROPOUT
 #define S2_f32_slm_size \
     (ugemm_kq_wg_tile_m * ugemm_kq_wg_tile_n * sizeof(float))
 #else
@@ -614,8 +620,9 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
 
     // S_slm, softmax for ugemm_vs also reused for dS
     local FMA_TYPE *S_slm = (local FMA_TYPE *)&slm[K_slm_size];
-#if USE_SYSTOLIC_UKERNEL
-    // f32 softmax cache, reused for dS^t (systolic only)
+#if USE_SYSTOLIC_UKERNEL || WITH_DROPOUT
+    // f32 softmax cache: un-dropped P for dS computation (step 20).
+    // Systolic path also reuses this for dS^t.
     local float *S2_f32_slm = (local float *)&slm[K_slm_size + S_slm_size];
 #endif
 
@@ -698,6 +705,7 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
     }
 
 #if WITH_DROPOUT
+    /* Hoist loop-invariant dropout scalars and batch offset once. */
 #if !DROPOUT_HOST_SCALARS
     long dropout_seed = dropout_seed_buf[0];
     long dropout_offset = use_dropout_offset ? dropout_offset_buf[0] : 0;
@@ -816,27 +824,25 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
         tile_elementwise(S_tile, scaled_exp);
 #undef scaled_exp
 
-#if WITH_DROPOUT
-        /* Apply inverted dropout to rebuilt attention probabilities (P). */
-        apply_dropout_s_tile(&S_tile, k0 + sg_i0_kq, wg_j0 + sg_j0_kq, k0end, q,
-                dropout_batch_head_base, k, dropout_use_offset, dropout_seed,
-                dropout_offset, dropout_threshold, dropout_inv_q
-#if DROPOUT_OUTPUT_MASK
-                ,
-                dropout_mask_buf
-#endif
-        );
-#endif
-
         barrier(CLK_LOCAL_MEM_FENCE);
         {
-#if USE_SYSTOLIC_UKERNEL
-            // store softmax in f32 for S2 reload (systolic only)
+#if USE_SYSTOLIC_UKERNEL || WITH_DROPOUT
+            /* Step 13: Store un-dropped P to S2_f32_slm.
+             * Needed later for step 20: dS = P ◦ (dP − D). */
             tile_store(S_tile, S2_f32_slm, ugemm_kq_wg_tile_m,
                     ugemm_kq_wg_tile_n, ugemm_kq_wg_tile_m, sg_i0_kq, sg_j0_kq);
 #endif
 
-            // Store softmax for ugemm_vs B-operand
+#if WITH_DROPOUT
+            /* Steps 14-15: Apply dropout to softmax output.
+             * P_dropped = P ◦ Z, used for dV GEMM (step 16). */
+            apply_dropout_s_tile(&S_tile, k0 + sg_i0_kq, q0 + sg_j0_kq, k,
+                    q, dropout_batch_head_base, k, use_dropout_offset,
+                    dropout_seed, dropout_offset, dropout_threshold,
+                    dropout_inv_q);
+#endif
+
+            // Store softmax (P_dropped if dropout, P otherwise) for ugemm_vs B-operand
 #if USE_SYSTOLIC_UKERNEL
             s_tile_type_packed S_tile_packed;
             tile_copy_to_vec2(S_tile, S_tile_packed, VEC_TYPE2);
@@ -880,9 +886,9 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
 
 #if WITH_DROPOUT
         /* Backprop through dropout Jacobian: dP = dP_raw * Z / q. */
-        apply_dropout_dP_tile(dP_tile, k0 + sg_i0_kq, wg_j0 + sg_j0_kq, k0end,
-                q, dropout_batch_head_base, k, dropout_use_offset, dropout_seed,
-                dropout_offset, dropout_threshold, dropout_inv_q);
+        apply_dropout_dP_tile(&dP_tile, k0 + sg_i0_kq, q0 + sg_j0_kq, k,
+                q, dropout_batch_head_base, k, use_dropout_offset,
+                dropout_seed, dropout_offset, dropout_threshold, dropout_inv_q);
 #endif
 
         p_sum_tile_type D_i;
@@ -891,14 +897,15 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
         tile_hbroadcast_sub(&dP_tile,
                 D_i); // needs output to be transposed from vtdA layout.C = N
 
-        // reload softmax since ugemm_vtdA() clobbers registers
+        /* Step 20: reload un-dropped softmax P for dS = P ◦ (dP − D). */
         {
             p_tile_type S2_tile;
-#if USE_SYSTOLIC_UKERNEL
+#if USE_SYSTOLIC_UKERNEL || WITH_DROPOUT
+            /* S2_f32_slm holds un-dropped P (stored before dropout). */
             tile_load(&S2_tile, S2_f32_slm, ugemm_kq_wg_tile_m,
                     ugemm_kq_wg_tile_n, ugemm_kq_wg_tile_m, sg_i0_kq, sg_j0_kq);
 #else
-            // reload from packed S_slm
+            // reload from packed S_slm (no dropout, so S_slm == P)
             p_tile_type_reblock S2_tile_reblock;
             tile_load_packed_src1(&S2_tile_reblock, S_slm, ugemm_vs_sg_tile_n,
                     ugemm_kq_wg_tile_n, sg_i0_kq, sg_j0_kq);
