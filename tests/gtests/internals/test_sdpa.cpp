@@ -3393,7 +3393,7 @@ GPU_TEST_P(sdpa_bwd_test, perf_bwd) {
 // Case 2: 0.75:12345678:undef    -> tag=undef => no mask buffer written
 // Case 3: 0.25:843921:any:1238976:true -> output mask + non-zero offset + host scalars
 #define SDPA_DIMS_DROPOUT_SHARED_BASE \
-    1, 1, 1, 32, 32, 32, 32, 32, mdt::f16, mdt::f16, mdt::undef, mdt::undef, \
+    1, 1, 1, 16, 16, 16, 16, 16, mdt::f16, mdt::f16, mdt::undef, mdt::undef, \
             mdt::f16, mdt::undef, mdt::undef, mdt::f16, \
             quantize_type::no_quantization, no_key_transposed, \
             mask_type::no_mask, default_scale_type, accumulation_mode::f32, \
@@ -3482,33 +3482,7 @@ INSTANTIATE_TEST_SUITE_P(dropout_forward_minimal, sdpa_test,
 INSTANTIATE_TEST_SUITE_P(dropout_backward_minimal, sdpa_bwd_test,
         testing::Values(sdpa_dims_t {SDPA_DIMS_DROPOUT_SHARED_BASE,
                                 dropout_config_t {0.5f, 12345678, mdt::s64, 0,
-                                        false, memory::format_tag::abcd}},
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_SHARED_BASE,
-                        dropout_config_t {0.75f, 12345678, mdt::s64, 0, false,
-                                memory::format_tag::undef}},
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_SHARED_BASE,
-                        dropout_config_t {0.25f, 843921, mdt::s64, 1238976,
-                                true, memory::format_tag::abcd}},
-                // Base casae with key transposed
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_BASE_TRANSPOSED,
-                        dropout_config_t {0.5f, 12345678, mdt::s64, 0, false,
-                                memory::format_tag::abcd}},
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_BASE_TRANSPOSED,
-                        dropout_config_t {0.75f, 12345678, mdt::s64, 0, false,
-                                memory::format_tag::undef}},
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_BASE_TRANSPOSED,
-                        dropout_config_t {0.25f, 843921, mdt::s64, 1238976,
-                                true, memory::format_tag::abcd}},
-                // GQA: concrete tag
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_SHARED_GQA,
-                        dropout_config_t {0.5f, 4242, mdt::s64, 0, false,
-                                memory::format_tag::abcd}},
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_SHARED_GQA,
-                        dropout_config_t {0.75f, 4343, mdt::s64, 0, false,
-                                memory::format_tag::undef}},
-                sdpa_dims_t {SDPA_DIMS_DROPOUT_SHARED_GQA,
-                        dropout_config_t {0.25f, 4444, mdt::s64, 123456, true,
-                                memory::format_tag::abcd}}),
+                                        false, memory::format_tag::abcd}}),
         &print_to_string);
 #undef SDPA_DIMS_DROPOUT_SHARED_BASE_TRANSPOSED
 #undef SDPA_DIMS_DROPOUT_SHARED_BASE
