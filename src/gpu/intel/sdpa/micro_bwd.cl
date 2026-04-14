@@ -884,17 +884,6 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
         p_tile_type dP_tile;
 #endif
 
-#if WITH_DS
-            /* DEBUG: dump raw dP into dS output for inspection */
-            {
-                s_tile_type_reblock S_dbg;
-                tile_copy_reblock(dP_tile, &S_dbg);
-                tile_store(S_dbg, dS, k_chunk, q_nchunk, k, k0 + sg_i0_kq,
-                        q0 + sg_j0_kq);
-            }
-            return; /* DEBUG: stop after raw dP to inspect */
-#endif
-
 #if WITH_DROPOUT
         /* Backprop through dropout Jacobian: dP = dP_raw * Z / q. */
         apply_dropout_dP_tile(&dP_tile, k0 + sg_i0_kq, q0 + sg_j0_kq, k,
@@ -947,6 +936,7 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
 #if WITH_DS
             tile_store(P_tile_reblock, dS, k_chunk, q_nchunk, k, k0 + sg_i0_kq,
                     q0 + sg_j0_kq);
+            return; /* DEBUG: stop after dS to inspect */
 #endif
 
             intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);

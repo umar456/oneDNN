@@ -1509,7 +1509,8 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
         dnnl::memory *dropout_mask_fwd_out = nullptr,
         bool with_timing = false,
         dnnl::memory *score2_out = nullptr,
-        dnnl::memory *diff_score2_out = nullptr) {
+        dnnl::memory *diff_score2_out = nullptr,
+        dnnl::memory *diff_score_f32_out = nullptr) {
 
     using namespace dnnl;
 
@@ -1787,13 +1788,46 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
             score_sz, mdt::f32, memory::format_tag::abcde);
     memory diff_score_f32_mem(diff_score_f32_md, eng);
 
+    // When dropout is enabled, apply the same mask to diff_score2_mem
+    // and compute un-dropped P for the softmax backward.
+    memory undropped_P(score_md, eng);
+    if (p.dropout.enabled()) {
+        // Compute un-dropped P by running softmax without dropout
+        primitive_attr softmax_nodrop_attr;
+        softmax_nodrop_attr.set_scratchpad_mode(scratchpad_mode::library);
+        auto softmax_nodrop_pd = softmax_forward::primitive_desc(eng,
+                prop_kind::forward_inference,
+                (algorithm)dnnl::impl::alg_kind::softmax_accurate_inf_as_zero,
+                score.get_desc(), score.get_desc(), 4, softmax_nodrop_attr);
+        auto softmax_nodrop = softmax_forward(softmax_nodrop_pd);
+        softmax_nodrop.execute(strm,
+                {{DNNL_ARG_SRC, score}, {DNNL_ARG_DST, undropped_P}});
+        strm.wait();
+
+        // Apply dropout mask to diff_score2_mem element-wise:
+        // diff_score2_mem[i] *= (score2[i] != 0) ? inv_q : 0
+        float inv_q_val = 1.0f / (1.0f - p.dropout.probability);
+        float *ds2_ptr = (float *)diff_score2_mem.map_data();
+        const float *s2_ptr = (const float *)score2.map_data();
+        size_t total = 1;
+        for (auto d : score_sz) total *= d;
+        for (size_t i = 0; i < total; i++) {
+            ds2_ptr[i] *= (s2_ptr[i] != 0.0f) ? inv_q_val : 0.0f;
+        }
+        score2.unmap_data((void *)s2_ptr);
+        diff_score2_mem.unmap_data(ds2_ptr);
+    }
+
     // backwards pass gradient of softmax
+    // Use un-dropped P as DST when dropout is enabled
+    memory &softmax_bwd_dst = p.dropout.enabled() ? undropped_P : score2;
     softmax_backward::primitive_desc softmax_bwd_pd(eng,
             algorithm::softmax_accurate, diff_score_f32_md, diff_score2_md,
             score_md, 4, softmax_fwd_pd);
     softmax_backward softmax_bwd(softmax_bwd_pd);
     softmax_bwd.execute(strm,
-            {{DNNL_ARG_DST, score2}, {DNNL_ARG_DIFF_DST, diff_score2_mem},
+            {{DNNL_ARG_DST, softmax_bwd_dst},
+                    {DNNL_ARG_DIFF_DST, diff_score2_mem},
                     {DNNL_ARG_DIFF_SRC, diff_score_f32_mem}});
 
     binary scale_bwd_prim;
@@ -1816,6 +1850,9 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
     diff_score_cast.execute(strm, diff_score_f32_mem, diff_score_mem);
 
     strm.wait();
+    if (diff_score_f32_out != nullptr) {
+        *diff_score_f32_out = diff_score_f32_mem;
+    }
     // print softmax gradient
 #if DEBUG_PRINT_MEM
     print_mem(diff_score_mem, "BWD dS");
@@ -1879,6 +1916,21 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
         strm.wait();
         mm_bwd_dS2.execute(strm, mm_bwd_dS2_args);
         strm.wait();
+
+        // Re-apply dropout mask to diff_score2_mem after matmul overwrites it
+        if (p.dropout.enabled()) {
+            float inv_q_val = 1.0f / (1.0f - p.dropout.probability);
+            float *ds2_ptr = (float *)diff_score2_mem.map_data();
+            const float *s2_ptr = (const float *)score2.map_data();
+            size_t total = 1;
+            for (auto d : score_sz) total *= d;
+            for (size_t i = 0; i < total; i++) {
+                ds2_ptr[i] *= (s2_ptr[i] != 0.0f) ? inv_q_val : 0.0f;
+            }
+            score2.unmap_data((void *)s2_ptr);
+            diff_score2_mem.unmap_data(ds2_ptr);
+        }
+
         mm_bwd_dV.execute(strm,
                 {{DNNL_ARG_SRC, score2_downcast}, {DNNL_ARG_WEIGHTS, dO_mem},
                         {DNNL_ARG_DST, dV_full_mem}});
@@ -1887,7 +1939,8 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
                     {{DNNL_ARG_SRC, dV_full_mem}, {DNNL_ARG_DST, dV_mem}});
 
         softmax_bwd.execute(strm,
-                {{DNNL_ARG_DST, score2}, {DNNL_ARG_DIFF_DST, diff_score2_mem},
+                {{DNNL_ARG_DST, softmax_bwd_dst},
+                        {DNNL_ARG_DIFF_DST, diff_score2_mem},
                         {DNNL_ARG_DIFF_SRC, diff_score_f32_mem}});
 
         if (scale_dt != mdt::undef) {
@@ -2487,98 +2540,60 @@ public:
         if (p.dropout.enabled()) {
             memory ref_score2;
             memory ref_diff_score2;
+            memory ref_diff_score_f32;
             prim_sdpa_quant_bwd(p, t, eng, strm, t.m_query, t.m_key_quantized,
                     scale_dt, t.m_scale, t.m_mask, t.m_value_quantized,
                     t.m_output, t.m_diff_output, invert_scale, doubled_memory,
                     t.m_diff_query, t.m_diff_key, t.m_diff_value,
                     p.dropout.has_output_mask() ? &ref_dropout_mask_fwd
                                                 : nullptr,
-                    /*with_timing=*/false, &ref_score2, &ref_diff_score2);
+                    /*with_timing=*/false, &ref_score2, &ref_diff_score2,
+                    &ref_diff_score_f32);
             strm.wait();
-            print_mem(t.m_dS, "DEBUG kernel dP output (via dS)");
-            print_mem(ref_diff_score2, "DEBUG ref raw dP (diff_score2)");
 
-            // Compare kernel dS (4D, p.dt.dt) vs ref raw dP and dP_dropped
+            // Compare kernel dS (4D, p.dt.dt) vs reference dS (5D, f32)
             const memory::dims dS_dims
                     = {p.mb, p.heads.q, p.seq_len.q, p.seq_len.kv};
-            // Reshape ref raw dP from 5D to 4D
-            auto ref_raw_4d = reshape(strm, ref_diff_score2,
-                    memory::desc(dS_dims, mdt::f32,
-                            memory::format_tag::abcd));
-            // Reshape ref P_dropped (score2) from 5D to 4D for mask derivation
-            auto ref_score2_4d = reshape(strm, ref_score2,
+            auto ref_dS_4d = reshape(strm, ref_diff_score_f32,
                     memory::desc(dS_dims, mdt::f32,
                             memory::format_tag::abcd));
             auto kern_f32 = as(strm, t.m_dS, mdt::f32);
             strm.wait();
 
-            const float *raw_ref_ptr
-                    = (const float *)ref_raw_4d.map_data();
-            const float *score2_ptr
-                    = (const float *)ref_score2_4d.map_data();
+            print_mem(t.m_dS, "DEBUG kernel dS (via dS output)");
+            print_mem(ref_diff_score_f32, "DEBUG ref dS (diff_score_f32)");
+
+            const float *ref_ptr
+                    = (const float *)ref_dS_4d.map_data();
             const float *kern_ptr
                     = (const float *)kern_f32.map_data();
             const size_t nelems = (size_t)p.mb * p.heads.q
                     * p.seq_len.q * p.seq_len.kv;
             const float atol = 1e-3f;
-            const float inv_q = 1.0f / (1.0f - p.dropout.probability);
 
-            // --- Comparison 1: kernel vs raw dP (before dropout) ---
-            printf("\n=== Comparison 1: kernel dS vs ref RAW dP ===\n");
-            int ndiff_raw = 0;
+            printf("\n=== Comparison: kernel dS vs ref dS ===\n");
+            int ndiff = 0;
             for (size_t idx = 0; idx < nelems; idx++) {
-                float r = raw_ref_ptr[idx], k = kern_ptr[idx];
+                float r = ref_ptr[idx], k = kern_ptr[idx];
                 float diff = std::abs(r - k);
                 if (diff > atol) {
-                    if (ndiff_raw < 64) {
+                    if (ndiff < 64) {
                         int kv = idx % p.seq_len.kv;
                         int tmp = idx / p.seq_len.kv;
                         int sq = tmp % p.seq_len.q;
                         tmp /= p.seq_len.q;
                         int h = tmp % p.heads.q;
                         int b = tmp / p.heads.q;
-                        printf("RAW MISMATCH [b=%d h=%d q=%d kv=%d]: "
-                               "kern=%.6f ref_raw=%.6f diff=%.6f\n",
+                        printf("dS MISMATCH [b=%d h=%d q=%d kv=%d]: "
+                               "kern=%.6f ref=%.6f diff=%.6f\n",
                                 b, h, sq, kv, k, r, diff);
                     }
-                    ndiff_raw++;
+                    ndiff++;
                 }
             }
-            printf("Raw dP mismatches: %d / %zu (atol=%.4f)\n",
-                    ndiff_raw, nelems, atol);
-
-            // --- Comparison 2: kernel vs dP_dropped ---
-            // dP_dropped = raw_dP * Z / (1-p), where Z[i] = (P_dropped[i] != 0)
-            printf("\n=== Comparison 2: kernel dS vs ref dP_DROPPED ===\n");
-            int ndiff_drop = 0;
-            for (size_t idx = 0; idx < nelems; idx++) {
-                float raw = raw_ref_ptr[idx];
-                float mask_val = (score2_ptr[idx] != 0.0f) ? 1.0f : 0.0f;
-                float ref_dropped = raw * mask_val * inv_q;
-                float k = kern_ptr[idx];
-                float diff = std::abs(ref_dropped - k);
-                if (diff > atol) {
-                    if (ndiff_drop < 64) {
-                        int kv = idx % p.seq_len.kv;
-                        int tmp = idx / p.seq_len.kv;
-                        int sq = tmp % p.seq_len.q;
-                        tmp /= p.seq_len.q;
-                        int h = tmp % p.heads.q;
-                        int b = tmp / p.heads.q;
-                        printf("DROP MISMATCH [b=%d h=%d q=%d kv=%d]: "
-                               "kern=%.6f ref_drop=%.6f (raw=%.6f mask=%.0f) "
-                               "diff=%.6f\n",
-                                b, h, sq, kv, k, ref_dropped, raw, mask_val,
-                                diff);
-                    }
-                    ndiff_drop++;
-                }
-            }
-            printf("dP_dropped mismatches: %d / %zu (atol=%.4f)\n",
-                    ndiff_drop, nelems, atol);
-
-            ref_raw_4d.unmap_data((void *)raw_ref_ptr);
-            ref_score2_4d.unmap_data((void *)score2_ptr);
+            printf("dS mismatches: %d / %zu (atol=%.4f)\n",
+                    ndiff, nelems, atol);
+            ref_dS_4d.unmap_data((void *)ref_ptr);
             kern_f32.unmap_data((void *)kern_ptr);
 
             return; // skip gradient comparisons — kernel returned early
