@@ -936,7 +936,6 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
 #if WITH_DS
             tile_store(P_tile_reblock, dS, k_chunk, q_nchunk, k, k0 + sg_i0_kq,
                     q0 + sg_j0_kq);
-            return; /* DEBUG: stop after dS to inspect */
 #endif
 
             intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);

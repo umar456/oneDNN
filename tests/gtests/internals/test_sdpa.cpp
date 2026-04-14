@@ -2595,8 +2595,6 @@ public:
                     ndiff, nelems, atol);
             ref_dS_4d.unmap_data((void *)ref_ptr);
             kern_f32.unmap_data((void *)kern_ptr);
-
-            return; // skip gradient comparisons — kernel returned early
         }
 
 #if DEBUG_PRINT_MEM
@@ -3483,6 +3481,20 @@ INSTANTIATE_TEST_SUITE_P(dropout_backward_minimal, sdpa_bwd_test,
         testing::Values(sdpa_dims_t {SDPA_DIMS_DROPOUT_SHARED_BASE,
                                 dropout_config_t {0.5f, 12345678, mdt::s64, 0,
                                         false, memory::format_tag::abcd}}),
+        &print_to_string);
+
+INSTANTIATE_TEST_SUITE_P(bwd_gqa_dropout, sdpa_bwd_test,
+        testing::Values(sdpa_dims_t {
+                2, 16, 2, 256, 256, 64, 64, 64,
+                mdt::f16, mdt::f16, mdt::undef, mdt::undef,
+                mdt::f16, mdt::undef, mdt::undef, mdt::f16,
+                quantize_type::no_quantization,
+                dnnl::memory::format_tag::abcd,
+                mask_type::twoD,
+                default_scale_type,
+                accumulation_mode::f32, accumulation_mode::f32,
+                dropout_config_t {0.5f, 12345678, mdt::s64, 123456, true,
+                        memory::format_tag::abcd}}),
         &print_to_string);
 #undef SDPA_DIMS_DROPOUT_SHARED_BASE_TRANSPOSED
 #undef SDPA_DIMS_DROPOUT_SHARED_BASE
