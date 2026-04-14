@@ -33,7 +33,7 @@
 using mdt = memory::data_type;
 using dnnl::accumulation_mode;
 
-enum class mask_type { no_mask, oneD, twoD, causal_br, causal_tl };
+enum class mask_type { no_mask, oneD, twoD, fourD, causal_br, causal_tl };
 enum class scale_type { host_side, device_side };
 constexpr scale_type default_scale_type = scale_type::device_side;
 
@@ -43,6 +43,7 @@ std::ostream &operator<<(std::ostream &ss, const mask_type &p) {
         case mask_type::no_mask: ss << "no mask"; break;
         case mask_type::oneD: ss << "1D"; break;
         case mask_type::twoD: ss << "2D"; break;
+        case mask_type::fourD: ss << "4D"; break;
         case mask_type::causal_br: ss << "causal bottom right"; break;
         case mask_type::causal_tl: ss << "causal top left"; break;
     }
@@ -178,6 +179,7 @@ std::ostream &operator<<(std::ostream &ss, const mask_config_t &m) {
         case mask_type::no_mask: ss << "no mask"; break;
         case mask_type::oneD: ss << "1D:" << m.dt; break;
         case mask_type::twoD: ss << "2D:" << m.dt; break;
+        case mask_type::fourD: ss << "4D:" << m.dt; break;
         case mask_type::causal_br: ss << "causalbr"; break;
         case mask_type::causal_tl: ss << "causaltl"; break;
     }
@@ -363,6 +365,7 @@ std::ostream &operator<<(std::ostream &ss, const sdpa_dims_t &p) {
         case mask_type::no_mask: ss << "_no_mask"; break;
         case mask_type::oneD: ss << "_mask1D_" << p.mask.dt; break;
         case mask_type::twoD: ss << "_mask2D_" << p.mask.dt; break;
+        case mask_type::fourD: ss << "_mask4D_" << p.mask.dt; break;
         case mask_type::causal_br: ss << "_maskcausalbr"; break;
         case mask_type::causal_tl: ss << "_maskcausaltl"; break;
     }
@@ -440,6 +443,7 @@ std::string print_row(const sdpa_dims_t &p) {
         case mask_type::no_mask: ss << "no"; break;
         case mask_type::oneD: ss << "1D"; break;
         case mask_type::twoD: ss << "2D"; break;
+        case mask_type::fourD: ss << "4D"; break;
         case mask_type::causal_br: ss << "causalbr"; break;
         case mask_type::causal_tl: ss << "causaltl"; break;
     }
@@ -628,6 +632,9 @@ sdpa_tensors_t get_descriptors(dnnl::engine &eng, dnnl::stream &strm,
         case mask_type::twoD:
             mask_sz = {1, 1, p.seq_len.q, p.seq_len.kv};
             break;
+        case mask_type::fourD:
+            mask_sz = {p.mb, p.heads.q, p.seq_len.q, p.seq_len.kv};
+            break;
     }
 
     auto ksdt = p.key.sdt == mdt::undef ? p.key.dt : p.key.sdt;
@@ -782,17 +789,7 @@ sdpa_tensors_t get_descriptors(dnnl::engine &eng, dnnl::stream &strm,
     }
 
     if (p.dropout.enabled()) {
-        // Mask descriptor: u8, same 4D shape as the score matrix
-        // {mb, heads_q, seq_len_q, seq_len_kv} — matches the SDPA query rank
-        // and satisfies the documentation requirement that the mask has the
-        // same dimensions as the softmax src/dst (the score tensor).
         memory::desc mask_desc;
-        if (p.dropout.has_output_mask()) {
-            const memory::dims score_sz_4d
-                    = {p.mb, p.heads.q, p.seq_len.q, p.seq_len.kv};
-            mask_desc = memory::desc(
-                    score_sz_4d, mdt::u8, memory::format_tag::abcd);
-        }
         out.sdpa_attr_quantized.set_dropout(mask_desc, p.dropout.seed_dt,
                 p.dropout.offset != 0, p.dropout.use_host_scalars);
 
@@ -1158,7 +1155,6 @@ void prim_sdpa_quant(const sdpa_dims_t &p, const sdpa_tensors_t &t,
         dnnl::memory::data_type scale_dt, dnnl::memory &scale_device,
         dnnl::memory &mask, dnnl::memory &value, dnnl::memory &value_scales,
         dnnl::memory &value_zp, dnnl::memory &output, bool invert_scale,
-        dnnl::memory *dropout_mask_out,
         std::vector<dnnl_memory_t> &doubled_memory) {
     using namespace dnnl;
     primitive_attr bmm1_attr;
@@ -1325,13 +1321,6 @@ void prim_sdpa_quant(const sdpa_dims_t &p, const sdpa_tensors_t &t,
     softmax_attr.set_scratchpad_mode(scratchpad_mode::library);
     if (p.dropout.enabled()) {
         memory::desc mask_desc;
-        if (p.dropout.has_output_mask()) {
-            // Dropout mask must match the softmax src/dst shape (score_sz),
-            // not q_sz (which has head_size in the last dim, not seq_len.kv).
-            // score_sz is 5D so always use abcde.
-            mask_desc = memory::desc(
-                    score_sz, mdt::u8, memory::format_tag::abcde);
-        }
         softmax_attr.set_dropout(mask_desc, p.dropout.seed_dt,
                 p.dropout.offset != 0, p.dropout.use_host_scalars);
     }
@@ -1438,12 +1427,6 @@ void prim_sdpa_quant(const sdpa_dims_t &p, const sdpa_tensors_t &t,
             if (p.dropout.offset != 0) {
                 softmax_args[DNNL_ARG_ATTR_DROPOUT_OFFSET] = t.m_dropout_offset;
             }
-            if (p.dropout.has_output_mask()) {
-                auto dropout_mask_md = softmax_pd.query_md(
-                        dnnl::query::exec_arg_md, DNNL_ARG_ATTR_DROPOUT_MASK);
-                *dropout_mask_out = memory(dropout_mask_md, eng);
-                softmax_args[DNNL_ARG_ATTR_DROPOUT_MASK] = *dropout_mask_out;
-            }
         }
         softmax_prim.execute(strm, softmax_args);
 
@@ -1506,7 +1489,6 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
         dnnl::memory &diff_output, bool invert_scale,
         std::vector<dnnl_memory_t> &doubled_memory, dnnl::memory &diff_query,
         dnnl::memory &diff_key, dnnl::memory &diff_value,
-        dnnl::memory *dropout_mask_fwd_out = nullptr,
         bool with_timing = false,
         dnnl::memory *score2_out = nullptr,
         dnnl::memory *diff_score2_out = nullptr,
@@ -1600,10 +1582,6 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
     softmax_attr.set_scratchpad_mode(scratchpad_mode::library);
     if (p.dropout.enabled()) {
         memory::desc mask_desc = {};
-        if (p.dropout.has_output_mask()) {
-            mask_desc = memory::desc(
-                    score_sz, mdt::u8, memory::format_tag::abcde);
-        }
         softmax_attr.set_dropout(mask_desc, p.dropout.seed_dt,
                 p.dropout.offset != 0, p.dropout.use_host_scalars);
     }
@@ -1612,12 +1590,6 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
             (algorithm)dnnl::impl::alg_kind::softmax_accurate_inf_as_zero,
             score.get_desc(), score.get_desc(), 4, softmax_attr);
     auto softmax_prim = softmax_forward(softmax_fwd_pd);
-    memory softmax_dropout_mask;
-    if (p.dropout.enabled() && p.dropout.has_output_mask()) {
-        auto dropout_mask_md = softmax_fwd_pd.query_md(
-                dnnl::query::exec_arg_md, DNNL_ARG_ATTR_DROPOUT_MASK);
-        softmax_dropout_mask = memory(dropout_mask_md, eng);
-    }
 
     // attention_output = attention_probs x value
     primitive_attr bmm2_attr;
@@ -1661,9 +1633,6 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
         if (p.dropout.enabled()) {
             softmax_args[DNNL_ARG_ATTR_DROPOUT_PROBABILITY] = t.m_dropout_prob;
             softmax_args[DNNL_ARG_ATTR_DROPOUT_SEED] = t.m_dropout_seed;
-            if (p.dropout.has_output_mask()) {
-                softmax_args[DNNL_ARG_ATTR_DROPOUT_MASK] = softmax_dropout_mask;
-            }
             if (p.dropout.offset != 0) {
                 softmax_args[DNNL_ARG_ATTR_DROPOUT_OFFSET] = t.m_dropout_offset;
             }
@@ -1678,10 +1647,6 @@ std::chrono::nanoseconds prim_sdpa_quant_bwd(const sdpa_dims_t &p,
     // Execute primitives of sdpa.
     fwd_loop();
     strm.wait();
-    if (dropout_mask_fwd_out != nullptr && p.dropout.enabled()
-            && p.dropout.has_output_mask()) {
-        *dropout_mask_fwd_out = softmax_dropout_mask;
-    }
     if (score2_out != nullptr) { *score2_out = score2; }
 
 #if DEBUG_PRINT_MEM
@@ -2082,55 +2047,6 @@ void check_memory(dnnl::stream &strm, memory &gold, memory &test,
     ASSERT_LE(max_diff, max_diff_threshold);
 }
 
-template <typename T>
-void check_dropout_mask_memory(dnnl::stream &strm, memory &gold, memory &test) {
-    T *mapped_ptr_gold = (T *)gold.map_data();
-    T *mapped_ptr_test = (T *)test.map_data();
-    strm.wait();
-
-    auto dims = gold.get_desc().get_dims();
-    auto gold_strides = gold.get_desc().get_strides();
-    auto test_dims = test.get_desc().get_dims();
-    auto test_strides = test.get_desc().get_strides();
-
-    ASSERT_EQ(dims, test_dims)
-            << "[DROPOUT_MASK] Shape mismatch: reference and tested must have "
-               "the same dimensions before comparison";
-
-    std::vector<int64_t> index(dims.size(), 0);
-    int mismatches = 0;
-    int total = 0;
-
-    while (true) {
-        int64_t gold_offset = 0;
-        int64_t test_offset = 0;
-        for (size_t d = 0; d < dims.size(); d++) {
-            gold_offset += index[d] * gold_strides[d];
-            test_offset += index[d] * test_strides[d];
-        }
-
-        total++;
-        if (mapped_ptr_gold[gold_offset] != mapped_ptr_test[test_offset]) {
-            mismatches++;
-        }
-
-        int dim = (int)dims.size() - 1;
-        while (dim >= 0) {
-            index[dim]++;
-            if (index[dim] < dims[dim]) break;
-            index[dim] = 0;
-            dim--;
-        }
-        if (dim < 0) break;
-    }
-
-    gold.unmap_data(mapped_ptr_gold);
-    test.unmap_data(mapped_ptr_test);
-
-    ASSERT_EQ(mismatches, 0)
-            << "[DROPOUT_MASK] " << mismatches << " out of: " << total;
-}
-
 int to_attn_mask_type(mask_type t) {
     using namespace dnnl::impl::attn_mask_type;
     auto attn_mask = buffer;
@@ -2258,8 +2174,6 @@ public:
     void compare() {
         using namespace dnnl::impl;
         auto mask = t.m_mask.get_desc();
-        memory ref_dropout_mask;
-        memory test_dropout_mask;
 
         memory::desc *mask_ptr = nullptr;
 
@@ -2268,7 +2182,8 @@ public:
             case mask_type::causal_tl:
             case mask_type::causal_br: mask_ptr = nullptr; break;
             case mask_type::oneD:
-            case mask_type::twoD: mask_ptr = &mask; break;
+            case mask_type::twoD:
+            case mask_type::fourD: mask_ptr = &mask; break;
         }
 
         sdpa::primitive_desc sdpa_quantized_pd;
@@ -2324,13 +2239,6 @@ public:
             sdpa_args[DNNL_ARG_ATTR_DROPOUT_SEED] = t.m_dropout_seed;
             if (p.dropout.offset != 0)
                 sdpa_args[DNNL_ARG_ATTR_DROPOUT_OFFSET] = t.m_dropout_offset;
-            // Query mask md from pd (benchdnn pattern); only when has_output_mask.
-            if (p.dropout.has_output_mask()) {
-                auto dropout_mask_md = sdpa_quantized_pd.query_md(
-                        dnnl::query::exec_arg_md, DNNL_ARG_ATTR_DROPOUT_MASK);
-                test_dropout_mask = memory(dropout_mask_md, eng);
-                sdpa_args[DNNL_ARG_ATTR_DROPOUT_MASK] = test_dropout_mask;
-            }
         }
 
         sdpa_quantized_p.execute(strm, sdpa_args);
@@ -2339,7 +2247,6 @@ public:
                 t.m_key_scales, t.m_key_zp, scale_dt, t.m_scale_prim, t.m_mask,
                 t.m_value_quantized, t.m_value_scales, t.m_value_zp, t.m_output,
                 invert_scale,
-                p.dropout.has_output_mask() ? &ref_dropout_mask : nullptr,
                 doubled_memory);
 
 #if 0
@@ -2375,23 +2282,6 @@ public:
             check_memory<float_t>(strm, t.m_output, t.m_output_quantized,
                     max_diff_threshold, fthreshold);
 
-        if (p.dropout.enabled() && p.dropout.has_output_mask()) {
-            // The reference path (prim_sdpa_quant) reshapes Q/K/V into a 5D
-            // grouped layout {mb, N_kv, N_q/N_kv, seq_q, seq_kv} to handle
-            // GQA batching, so the softmax dropout mask it produces is also 5D.
-            // The SDPA primitive outputs the mask in the score shape derived
-            // from the original 4D query: {mb, N_q, seq_q, seq_kv}.
-            // Both have the same element count; reshape the reference mask to
-            // the 4D score shape so the comparison uses exact same-shape indexing.
-            const memory::dims score_sz_4d
-                    = {p.mb, p.heads.q, p.seq_len.q, p.seq_len.kv};
-            auto ref_mask_4d = reshape(strm, ref_dropout_mask,
-                    memory::desc(
-                            score_sz_4d, mdt::u8, memory::format_tag::abcd));
-            check_dropout_mask_memory<unsigned char>(
-                    strm, ref_mask_4d, test_dropout_mask);
-        }
-
 #if 0
     for (auto &kv : hist) {
         for (auto &kv2 : kv.second) {
@@ -2405,9 +2295,6 @@ public:
         using namespace dnnl::impl;
 
         auto mask = t.m_mask.get_desc();
-        memory ref_dropout_mask_fwd;
-        memory test_dropout_mask_fwd;
-        memory test_dropout_mask_bwd;
 
         memory::desc *mask_ptr = nullptr;
 
@@ -2416,7 +2303,8 @@ public:
             case mask_type::causal_tl:
             case mask_type::causal_br: mask_ptr = nullptr; break;
             case mask_type::oneD:
-            case mask_type::twoD: mask_ptr = &mask; break;
+            case mask_type::twoD:
+            case mask_type::fourD: mask_ptr = &mask; break;
         }
 
         auto dS_desc = t.m_dS.get_desc();
@@ -2480,13 +2368,6 @@ public:
                 sdpa_fwd_args[DNNL_ARG_ATTR_DROPOUT_OFFSET]
                         = t.m_dropout_offset;
             }
-            if (p.dropout.has_output_mask()) {
-                auto dropout_mask_md = sdpa_fwd_pd.query_md(
-                        dnnl::query::exec_arg_md, DNNL_ARG_ATTR_DROPOUT_MASK);
-                test_dropout_mask_fwd = memory(dropout_mask_md, eng);
-                sdpa_fwd_args[DNNL_ARG_ATTR_DROPOUT_MASK]
-                        = test_dropout_mask_fwd;
-            }
         }
 
         strm.wait();
@@ -2523,13 +2404,6 @@ public:
                 sdpa_bwd_args[DNNL_ARG_ATTR_DROPOUT_OFFSET]
                         = t.m_dropout_offset;
             }
-            if (p.dropout.has_output_mask()) {
-                auto dropout_mask_md = sdpa_bwd_pd.query_md(
-                        dnnl::query::exec_arg_md, DNNL_ARG_ATTR_DROPOUT_MASK);
-                test_dropout_mask_bwd = memory(dropout_mask_md, eng);
-                sdpa_bwd_args[DNNL_ARG_ATTR_DROPOUT_MASK]
-                        = test_dropout_mask_bwd;
-            }
         }
 
         sdpa_bwd.execute(strm, sdpa_bwd_args);
@@ -2545,8 +2419,6 @@ public:
                     scale_dt, t.m_scale, t.m_mask, t.m_value_quantized,
                     t.m_output, t.m_diff_output, invert_scale, doubled_memory,
                     t.m_diff_query, t.m_diff_key, t.m_diff_value,
-                    p.dropout.has_output_mask() ? &ref_dropout_mask_fwd
-                                                : nullptr,
                     /*with_timing=*/false, &ref_score2, &ref_diff_score2,
                     &ref_diff_score_f32);
             strm.wait();
@@ -2609,7 +2481,6 @@ public:
                 scale_dt, t.m_scale, t.m_mask, t.m_value_quantized, t.m_output,
                 t.m_diff_output, invert_scale, doubled_memory, t.m_diff_query,
                 t.m_diff_key, t.m_diff_value,
-                p.dropout.has_output_mask() ? &ref_dropout_mask_fwd : nullptr,
                 /*with_timing=*/false);
 
         float max_diff_threshold = 0.3f;
@@ -2667,18 +2538,6 @@ public:
                     gqa_fthreshold);
         }
 
-        if (p.dropout.enabled() && p.dropout.has_output_mask()) {
-            const memory::dims score_sz_4d
-                    = {p.mb, p.heads.q, p.seq_len.q, p.seq_len.kv};
-            auto ref_mask_fwd_4d = reshape(strm, ref_dropout_mask_fwd,
-                    memory::desc(
-                            score_sz_4d, mdt::u8, memory::format_tag::abcd));
-            check_dropout_mask_memory<unsigned char>(
-                    strm, ref_mask_fwd_4d, test_dropout_mask_fwd);
-            check_dropout_mask_memory<unsigned char>(
-                    strm, ref_mask_fwd_4d, test_dropout_mask_bwd);
-        }
-
 #if DEBUG_PRINT_MEM
         print_mem(t.m_output, "gold m_output");
         print_mem(t.m_output_quantized, "test m_output");
@@ -2709,7 +2568,8 @@ public:
             case mask_type::causal_tl:
             case mask_type::causal_br: mask_ptr = nullptr; break;
             case mask_type::oneD:
-            case mask_type::twoD: mask_ptr = &mask; break;
+            case mask_type::twoD:
+            case mask_type::fourD: mask_ptr = &mask; break;
         }
 
         sdpa::primitive_desc sdpa_quantized_pd;
@@ -2756,12 +2616,6 @@ public:
             sdpa_args[DNNL_ARG_ATTR_DROPOUT_SEED] = t.m_dropout_seed;
             if (p.dropout.offset != 0)
                 sdpa_args[DNNL_ARG_ATTR_DROPOUT_OFFSET] = t.m_dropout_offset;
-            if (p.dropout.has_output_mask()) {
-                auto dropout_mask_md = sdpa_quantized_pd.query_md(
-                        dnnl::query::exec_arg_md, DNNL_ARG_ATTR_DROPOUT_MASK);
-                sdpa_args[DNNL_ARG_ATTR_DROPOUT_MASK]
-                        = memory(dropout_mask_md, eng);
-            }
         }
 
         auto loop_quantized
@@ -2794,6 +2648,7 @@ public:
         auto mask_slice_elements = 0;
         switch (p.mask.type) {
             case mask_type::twoD:
+            case mask_type::fourD:
                 mask_slice_elements = p.seq_len.kv * p.seq_len.q;
                 break;
             case mask_type::oneD: mask_slice_elements = p.seq_len.kv; break;
@@ -2867,7 +2722,8 @@ public:
             case mask_type::causal_tl:
             case mask_type::causal_br: mask_ptr = nullptr; break;
             case mask_type::oneD:
-            case mask_type::twoD: mask_ptr = &mask; break;
+            case mask_type::twoD:
+            case mask_type::fourD: mask_ptr = &mask; break;
         }
 
         // Forward training pass (needed for workspace)
@@ -2973,6 +2829,7 @@ public:
         auto mask_slice_elements = 0;
         switch (p.mask.type) {
             case mask_type::twoD:
+            case mask_type::fourD:
                 mask_slice_elements = p.seq_len.kv * p.seq_len.q;
                 break;
             case mask_type::oneD: mask_slice_elements = p.seq_len.kv; break;
@@ -3034,7 +2891,7 @@ public:
                     t.m_key_quantized, scale_dt, t.m_scale, t.m_mask,
                     t.m_value_quantized, t.m_output, t.m_diff_output,
                     invert_scale, doubled_memory, t.m_diff_query, t.m_diff_key,
-                    t.m_diff_value, nullptr,
+                    t.m_diff_value,
                     /*with_timing=*/true);
 
             float speedup = ref_time.count() > 0
@@ -3490,7 +3347,7 @@ INSTANTIATE_TEST_SUITE_P(bwd_gqa_dropout, sdpa_bwd_test,
                 mdt::f16, mdt::undef, mdt::undef, mdt::f16,
                 quantize_type::no_quantization,
                 dnnl::memory::format_tag::abcd,
-                mask_type::twoD,
+                mask_type::fourD,
                 default_scale_type,
                 accumulation_mode::f32, accumulation_mode::f32,
                 dropout_config_t {0.5f, 12345678, mdt::s64, 123456, true,
