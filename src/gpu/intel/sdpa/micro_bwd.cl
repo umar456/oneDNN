@@ -258,7 +258,12 @@ DECLARE_2D_TILE_SLM_ADD_T(a_tile_type, float, SUBGROUP_SIZE,
 inline void apply_dropout_s_tile(
         s_tile_type *tile, int tile_offset_r, int tile_offset_c, int max_r,
         int max_c, ulong batch_head_base, int k_stride, int use_dropout_offset,
-        long seed, long offset, uint threshold, float inv_q) {
+        long seed, long offset, uint threshold, float inv_q
+#if DROPOUT_OUTPUT_MASK
+        ,
+        global uchar *mask_buf
+#endif
+) {
 
 #define dropout_predicate_s(offset_r, offset_c) \
     ({ \
@@ -282,6 +287,17 @@ inline void apply_dropout_s_tile(
     tile_binary(tmp, scale_tile, dropout_mul_s);
 #undef dropout_mul_s
     *tile = tmp;
+
+#if DROPOUT_OUTPUT_MASK
+    /* Derive uchar mask from scale_tile: nonzero -> 1 (keep), zero -> 0 (drop) */
+#define dropout_scale_to_mask_s(x) ((uchar)((x) != 0.f))
+    tile_store_global_bounds_cvt(scale_tile, mask_buf + batch_head_base,
+            (ulong)k_stride, tile_offset_r, tile_offset_c, max_r, max_c,
+            dropout_scale_to_mask_s, SUBGROUP_SIZE, ugemm_kq_c_type_block0,
+            ugemm_kq_c_type_block1, ugemm_kq_c_type_nblock0,
+            ugemm_kq_c_type_nblock1);
+#undef dropout_scale_to_mask_s
+#endif
 
 #undef dropout_predicate_s
 }
@@ -839,7 +855,12 @@ micro_sdpa_bwd(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
             apply_dropout_s_tile(&S_tile, k0 + sg_i0_kq, q0 + sg_j0_kq, k,
                     q, dropout_batch_head_base, k, use_dropout_offset,
                     dropout_seed, dropout_offset, dropout_threshold,
-                    dropout_inv_q);
+                    dropout_inv_q
+#if DROPOUT_OUTPUT_MASK
+                    ,
+                    dropout_mask_buf
+#endif
+            );
 #endif
 
             // Store softmax (P_dropped if dropout, P otherwise) for ugemm_vs B-operand
