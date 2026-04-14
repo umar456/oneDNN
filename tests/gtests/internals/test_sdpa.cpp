@@ -3250,6 +3250,10 @@ GPU_TEST_P(sdpa_bwd_test_datatypes, compare_bwd) {
     compare_bwd();
 }
 
+GPU_TEST_P(sdpa_bwd_test, compare_bwd) {
+    compare_bwd();
+}
+
 GPU_TEST_P(sdpa_test, perf) {
     perf();
 }
