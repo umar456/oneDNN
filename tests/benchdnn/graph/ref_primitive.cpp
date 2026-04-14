@@ -376,19 +376,31 @@ void ref_primitive_t::check_correctness(
         // complex fusion (such as SDP) with a specific data type, setting such
         // unconditional threshold is potentially unsafe.
         //
-        // So far, the issue only with pure bf16 patterns, and here's why:
+        // So far, the issue only with pure bf16 and f16 patterns, and here's
+        // why:
         // * f32 supposed to be exact on both ends as computations repeat each
         //   other on both ends.
         // * int8 softmax's output are integer values which in turn makes second
         //   matmul's output precise.
-        // * bf16 softmax's output contains irregular floating-point values that
-        //   potentially get accumulated in a different order on each end, and
-        //   it leads to an output mismatch. Different underlying
+        // * bf16/f16 softmax's output contains irregular floating-point values
+        //   that potentially get accumulated in a different order on each end,
+        //   and it leads to an output mismatch. Different underlying
         //   implementations can add more to that.
         //
-        // Note: the following threshold is obtained from actual runs on
+        // For f16, SDPA backward patterns have additional precision loss from
+        // intermediate f32-to-f16 conversions (e.g., SLM packing) that the
+        // reference doesn't model. A relaxed p2p threshold ensures the error
+        // count stays within the norm fallback gate (total/1024).
+        //
+        // Note: the following thresholds are obtained from actual runs on
         // different hardware.
-        cmp.set_threshold_norm(2.5e-3f);
+        const auto out_dt = mem_dt.dt();
+        if (out_dt == dnnl_f16) {
+            cmp.set_threshold(5e-3f);
+            cmp.set_threshold_norm(5e-3f);
+        } else {
+            cmp.set_threshold_norm(2.5e-3f);
+        }
         dnn_mem_t mem_fp_abx(mem_fp, dnnl_f32, tag::abx, ::get_cpu_engine());
         // Clear previous output stats.
         auto cur_res_state = res->state;
